@@ -11,6 +11,15 @@ import path from "node:path";
 import os from "node:os";
 
 import {
+  safeSegment,
+  containedJoin,
+  readNativeMessage,
+  pruneExpiredRequests,
+  MAX_CLIENT_LINE_BYTES,
+  MAX_HELLO_BYTES,
+  REQUEST_TTL_MS
+} from "./hardening.js";
+import {
   getPipePath,
   ensureSocketDir,
   clearStaleSocket,
@@ -18,23 +27,6 @@ import {
 } from "./endpoint.js";
 
 // --- Native messaging protocol (Chrome <-> this process) ---
-
-function readNativeMessage(buffer) {
-  const messages = [];
-  let offset = 0;
-  while (offset + 4 <= buffer.length) {
-    const len = buffer.readUInt32LE(offset);
-    if (offset + 4 + len > buffer.length) break;
-    const json = buffer.subarray(offset + 4, offset + 4 + len).toString("utf-8");
-    try {
-      messages.push(JSON.parse(json));
-    } catch (e) {
-      // skip malformed
-    }
-    offset += 4 + len;
-  }
-  return { messages, remainder: buffer.subarray(offset) };
-}
 
 function writeNativeMessage(obj) {
   const json = JSON.stringify(obj);
@@ -105,6 +97,12 @@ function onIncomingConnection(socket) {
   socket.on("data", function onEarlyData(chunk) {
     if (classified) return;
     buffer = Buffer.concat([buffer, chunk]);
+    if (buffer.length > MAX_HELLO_BYTES) {
+      classified = true;
+      clearTimeout(classifyTimer);
+      socket.destroy();
+      return;
+    }
     const idx = buffer.indexOf(10);
     if (idx === -1) return;
 
@@ -180,7 +178,7 @@ function attachClient(socket, initialBuffer) {
           // Namespace the id so concurrent sessions cannot collide, and so a
           // response can be routed back to the one client that asked.
           const prefixedId = `h${clientId}_${msg.id}`;
-          clientRequestMap.set(prefixedId, { clientId, originalId: msg.id });
+          clientRequestMap.set(prefixedId, { clientId, originalId: msg.id, expiresAt: Date.now() + REQUEST_TTL_MS });
           writeNativeMessage({ ...msg, id: prefixedId });
         }
       } catch {
@@ -192,6 +190,12 @@ function attachClient(socket, initialBuffer) {
   pump();
   socket.on("data", (chunk) => {
     buffer = Buffer.concat([buffer, chunk]);
+    // No newline within the cap means this peer will never produce a
+    // parseable request; drop it instead of buffering without bound.
+    if (buffer.length > MAX_CLIENT_LINE_BYTES && buffer.indexOf(10) === -1) {
+      socket.destroy();
+      return;
+    }
     pump();
   });
   socket.on("close", () => {
@@ -252,7 +256,7 @@ function handleSaveAudit(msg) {
       ".config",
       "open-claude-in-chrome",
       "audits",
-      String(msg.session_id || "unknown")
+      safeSegment(msg.session_id)
     );
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "audit.json"), JSON.stringify(msg.payload ?? {}, null, 2));
@@ -268,7 +272,7 @@ function handleSaveRecording(msg) {
       ".config",
       "open-claude-in-chrome",
       "recordings",
-      String(msg.recording_id || "unknown")
+      safeSegment(msg.recording_id)
     );
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(
@@ -277,7 +281,7 @@ function handleSaveRecording(msg) {
     );
     // Ship the schema descriptor alongside so the agent knows how to read it.
     if (typeof msg.schema_md === "string" && msg.schema_md) {
-      fs.writeFileSync(path.join(dir, `SCHEMA_${msg.schema || "v0"}.md`), msg.schema_md);
+      fs.writeFileSync(path.join(dir, `SCHEMA_${safeSegment(msg.schema, "v0")}.md`), msg.schema_md);
     }
     writeNativeMessage({
       type: "recording_saved",
@@ -309,9 +313,10 @@ function handleSaveAudio(msg) {
       ".config",
       "open-claude-in-chrome",
       "recordings",
-      String(msg.recording_id || "unknown")
+      safeSegment(msg.recording_id)
     );
-    const file = path.join(base, rel);
+    const file = containedJoin(base, rel);
+    if (!file) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const buf = Buffer.from(String(msg.b64 || ""), "base64");
     if (msg.append) fs.appendFileSync(file, buf);
@@ -331,12 +336,12 @@ function handleSaveScreenshot(msg) {
       ".config",
       "open-claude-in-chrome",
       "recordings",
-      String(msg.recording_id || "unknown"),
+      safeSegment(msg.recording_id),
       "images"
     );
     fs.mkdirSync(dir, { recursive: true });
     const b64 = String(msg.dataUrl || "").replace(/^data:image\/\w+;base64,/, "");
-    if (b64) fs.writeFileSync(path.join(dir, String(msg.name)), Buffer.from(b64, "base64"));
+    if (b64) fs.writeFileSync(path.join(dir, safeSegment(msg.name, "frame.jpg")), Buffer.from(b64, "base64"));
   } catch {
     // best-effort
   }
@@ -409,8 +414,16 @@ let stdinBuffer = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
   lastExtensionTraffic = Date.now();
   stdinBuffer = Buffer.concat([stdinBuffer, chunk]);
-  const { messages, remainder } = readNativeMessage(stdinBuffer);
+  const { messages, remainder, error } = readNativeMessage(stdinBuffer);
   stdinBuffer = remainder;
+  if (error) {
+    // Framing is desynced; there is no resync point, and dying is the
+    // recoverable state (Chrome respawns us, clients reconnect).
+    process.stderr.write(`Native messaging framing error: ${error} — exiting.
+`);
+    recordExit(`framing error: ${error}`);
+    process.exit(0);
+  }
 
   for (const msg of messages) {
     // Handle recording saves locally (write to disk + reply); don't forward.
@@ -496,6 +509,7 @@ function recordExit(reason) {
 }
 
 setInterval(() => {
+  pruneExpiredRequests(clientRequestMap);
   if (heartbeatsSeen < 2) return; // never saw a heartbeat: not our signal to use
   const silentFor = Date.now() - lastExtensionTraffic;
   if (silentFor < SILENCE_LIMIT_MS) return;
